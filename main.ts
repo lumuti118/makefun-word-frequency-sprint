@@ -1,173 +1,188 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 
-// Byte-level open-addressing hash table over the raw input Buffer.
-// Slot layout in one Int32Array (4 ints/slot): [hash, start, len, count].
-// count === 0 marks an empty slot. Strings are extracted only for the
-// final top-10 words.
-//
-// Hash: h = h*33 + (byte & 31), where byte&31 maps 'a'..'z' to 1..26.
-// Digits are < 33, so for words of length <= 6 the hash is an injective
-// base-33 encoding of the word itself: hash+len equality is then exact
-// identity and no byte comparison is needed. For longer words every
-// byte still feeds the hash (33 is odd, so no byte's contribution ever
-// vanishes mod 2^32), and a hash+len match is always confirmed by a
-// full byte-by-byte comparison, so crafted hash collisions (including
-// a word like "constructor") can never merge distinct words.
-// Bucket index: Fibonacci hashing (high bits of h * 2^32/phi), which
-// spreads both low-bit (last letters) and high-bit (first letters)
-// differences. Linear probing.
-
-const name = readdirSync('/input')[0];
-const buf = readFileSync('/input/' + name);
-const n = buf.length;
-
-// Size for the expected distinct count (hidden max ~88k): load stays
-// low, table stays cache-resident; grows (rehash) if ever exceeded.
-let cap = 16384;
-while (cap * 11 < n && cap < 262144) cap <<= 1;
-let mask = cap - 1;
-let shift = 32 - (31 - Math.clz32(cap));
-let tab = new Int32Array(cap * 4);
-const distinct = []; // slot indices, in first-occurrence order
-let maxCount = 0;
-
-function grow() {
-  const old = tab;
-  cap <<= 1;
-  mask = cap - 1;
-  shift--;
-  tab = new Int32Array(cap * 4);
-  for (let d = 0; d < distinct.length; d++) {
-    const ob = distinct[d] << 2;
-    let idx = Math.imul(old[ob], 2654435761) >>> shift;
-    while (tab[(idx << 2) + 3] !== 0) idx = (idx + 1) & mask;
-    const nb = idx << 2;
-    tab[nb] = old[ob];
-    tab[nb + 1] = old[ob + 1];
-    tab[nb + 2] = old[ob + 2];
-    tab[nb + 3] = old[ob + 3];
-    distinct[d] = idx;
+function main(): void {
+  const names = readdirSync('/input');
+  let id = '';
+  for (let k = 0; k < names.length; k++) {
+    const nm = names[k];
+    if (nm.endsWith('.in')) { id = nm.slice(0, -3); break; }
   }
-}
+  const raw = readFileSync('/input/' + id + '.in');
+  const n = raw.length;
+  // Copy with a trailing space sentinel so the word loop needs no
+  // end-of-input check; the copy is a native memcpy.
+  const buf = Buffer.allocUnsafe(n + 1);
+  raw.copy(buf);
+  buf[n] = 32;
+  const b = new Uint8Array(buf.buffer, buf.byteOffset, n + 1);
 
-// Full byte equality of buf[start..start+len) with buf[s2..s2+len).
-// Last byte first: rejects suffix-differing long-prefix words at once.
-function eqBytes(start, len, s2) {
-  if (buf[start + len - 1] !== buf[s2 + len - 1]) return false;
-  for (let k = 0; k < len - 1; k++) {
-    if (buf[start + k] !== buf[s2 + k]) return false;
-  }
-  return true;
-}
+  // Table sized from input bytes, grown by rehashing if distinct words
+  // ever pass half the capacity, so it can never fill up. Starting
+  // smaller than the worst case keeps the working set in cache.
+  // `occupied` lists the filled slots so the final passes walk the
+  // distinct words instead of the whole table.
+  let cap = 1024;
+  while (cap < 262144 && cap * 24 < n) cap <<= 1;
+  let mask = cap - 1;
+  let hashes = new Int32Array(cap);
+  let starts = new Int32Array(cap);
+  let lens = new Int32Array(cap);
+  let counts = new Int32Array(cap);
+  let occupied = new Int32Array(cap);
+  let distinct = 0;
 
-// Lexicographic byte order of two table slots; prefix word first.
-function cmpSlots(a, b) {
-  const ab = a << 2;
-  const bb = b << 2;
-  const as = tab[ab + 1];
-  const bs = tab[bb + 1];
-  const al = tab[ab + 2];
-  const bl = tab[bb + 2];
-  const m = al < bl ? al : bl;
-  for (let k = 0; k < m; k++) {
-    const d = buf[as + k] - buf[bs + k];
-    if (d !== 0) return d;
-  }
-  return al - bl;
-}
-
-let i = 0;
-while (i < n) {
-  let b = buf[i];
-  if (b <= 32) { i++; continue; } // space/tab/LF/CR are all <= 32; a-z are not
-  const start = i;
-  let h = 0;
+  let i = 0;
   while (i < n) {
-    b = buf[i];
-    if (b <= 32) break;
-    h = (h * 33 + (b & 31)) | 0;
-    i++;
-  }
-  const len = i - start;
-  let idx = Math.imul(h, 2654435761) >>> shift;
-  for (;;) {
-    const base = idx << 2;
-    const c = tab[base + 3];
-    if (c === 0) {
-      tab[base] = h;
-      tab[base + 1] = start;
-      tab[base + 2] = len;
-      tab[base + 3] = 1;
-      distinct.push(idx);
-      if (maxCount < 1) maxCount = 1;
-      if (distinct.length > cap - (cap >> 2)) grow(); // load > 0.75
-      break;
+    let c = b[i];
+    if (c < 97) { i++; continue; } // whitespace; letters are a-z (97-122)
+    const start = i;
+    // Base-31 hash, digits 1-26. For words of up to 6 letters the value
+    // stays positive and is a unique base-31 numeral across all lengths
+    // up to 6, so an equal stored hash alone proves the words identical.
+    // Longer words wrap modulo 2^32, get the sign bit forced on (so they
+    // can never equal a short word's hash), and always get a full byte
+    // comparison below, so crafted hash collisions can never merge two
+    // different words. An empty slot is counts[idx] === 0.
+    let h = 0;
+    do {
+      h = ((h << 5) - h + c - 96) | 0;
+      c = b[++i];
+    } while (c >= 97);
+    const len = i - start;
+    const stored = len <= 6 ? h : (h | -2147483648);
+    let idx = (stored ^ (stored >>> 15)) & mask;
+    for (;;) {
+      const ct = counts[idx];
+      if (ct === 0) {
+        hashes[idx] = stored;
+        starts[idx] = start;
+        lens[idx] = len;
+        counts[idx] = 1;
+        occupied[distinct++] = idx;
+        if (distinct * 2 > cap) {
+          cap <<= 1;
+          mask = cap - 1;
+          const nh = new Int32Array(cap);
+          const ns = new Int32Array(cap);
+          const nl = new Int32Array(cap);
+          const nc = new Int32Array(cap);
+          for (let k = 0; k < distinct; k++) {
+            const os = occupied[k];
+            const hh = hashes[os];
+            let ni = (hh ^ (hh >>> 15)) & mask;
+            while (nc[ni] !== 0) ni = (ni + 1) & mask;
+            nh[ni] = hh;
+            ns[ni] = starts[os];
+            nl[ni] = lens[os];
+            nc[ni] = counts[os];
+            occupied[k] = ni;
+          }
+          hashes = nh; starts = ns; lens = nl; counts = nc;
+          if (occupied.length < cap) {
+            const no = new Int32Array(cap);
+            no.set(occupied.subarray(0, distinct));
+            occupied = no;
+          }
+        }
+        break;
+      }
+      if (hashes[idx] === stored) {
+        if (len <= 6) { counts[idx] = ct + 1; break; }
+        if (lens[idx] === len) {
+          const s2 = starts[idx];
+          let same: boolean;
+          if (len >= 24) {
+            // Native memcmp wins on long shared prefixes.
+            same = buf.compare(buf, s2, s2 + len, start, start + len) === 0;
+          } else {
+            let j = 0;
+            while (j < len && b[start + j] === b[s2 + j]) j++;
+            same = j === len;
+          }
+          if (same) { counts[idx] = ct + 1; break; }
+        }
+      }
+      idx = (idx + 1) & mask;
     }
-    if (tab[base] === h && tab[base + 2] === len &&
-        (len <= 6 || eqBytes(start, len, tab[base + 1]))) {
-      const nc = c + 1;
-      tab[base + 3] = nc;
-      if (nc > maxCount) maxCount = nc;
-      break;
-    }
-    idx = (idx + 1) & mask;
   }
-}
 
-// ---- Top 10: count desc, then lexicographic asc. ----
-const D = distinct.length;
-let top;
-if (D <= 10) {
-  top = distinct.slice();
-} else {
-  // Histogram of counts -> threshold count T of the 10th word.
-  const hist = new Int32Array(maxCount + 1);
-  for (let d = 0; d < D; d++) hist[tab[(distinct[d] << 2) + 3]]++;
-  let greater = 0;
-  let T = maxCount;
-  while (greater + hist[T] < 10) { greater += hist[T]; T--; }
-  const need = 10 - greater; // ties at T to take, lexicographically smallest
-  top = [];
-  const ties = []; // kept sorted ascending by word, length <= need
-  for (let d = 0; d < D; d++) {
-    const slot = distinct[d];
-    const c = tab[(slot << 2) + 3];
-    if (c > T) {
-      top.push(slot);
-    } else if (c === T) {
-      if (ties.length < need) {
-        let p = ties.length;
-        while (p > 0 && cmpSlots(slot, ties[p - 1]) < 0) p--;
-        ties.splice(p, 0, slot);
-      } else if (cmpSlots(slot, ties[need - 1]) < 0) {
-        let p = need - 1;
-        while (p > 0 && cmpSlots(slot, ties[p - 1]) < 0) p--;
-        ties.splice(p, 0, slot);
-        ties.length = need;
+  // Lexicographic compare of two table slots over the raw bytes;
+  // a strict prefix sorts before the longer word.
+  const lexCmp = (x: number, y: number): number => {
+    const la = lens[x];
+    const lb = lens[y];
+    const m = la < lb ? la : lb;
+    const sa = starts[x];
+    const sb = starts[y];
+    for (let j = 0; j < m; j++) {
+      const d = b[sa + j] - b[sb + j];
+      if (d !== 0) return d;
+    }
+    return la - lb;
+  };
+
+  if (distinct === 0) {
+    writeFileSync('/output/' + id + '.out', '');
+    return;
+  }
+  let maxCount = 0;
+  for (let k = 0; k < distinct; k++) {
+    const ct = counts[occupied[k]];
+    if (ct > maxCount) maxCount = ct;
+  }
+
+  let chosen: number[];
+  if (distinct <= 10) {
+    chosen = Array.from(occupied.subarray(0, distinct));
+    chosen.sort((a, b) => counts[b] - counts[a] || lexCmp(a, b));
+  } else {
+    // Histogram of counts to find the 10th-place threshold count.
+    const hist = new Int32Array(maxCount + 1);
+    for (let k = 0; k < distinct; k++) hist[counts[occupied[k]]]++;
+    let need = 10;
+    let thresh = 1;
+    for (let ct = maxCount; ct >= 1; ct--) {
+      if (hist[ct] >= need) { thresh = ct; break; }
+      need -= hist[ct];
+    }
+    // Slots above the threshold are in for sure (fewer than 10 of them).
+    // From the threshold ties keep only the lexicographically smallest
+    // `need` slots, in a tiny sorted array, so a huge tie group costs
+    // one comparison per word instead of a full sort.
+    const definite: number[] = [];
+    const tied: number[] = [];
+    for (let k = 0; k < distinct; k++) {
+      const s = occupied[k];
+      const ct = counts[s];
+      if (ct > thresh) {
+        definite.push(s);
+      } else if (ct === thresh) {
+        if (tied.length < need) {
+          let p = tied.length;
+          tied.push(s);
+          while (p > 0 && lexCmp(tied[p], tied[p - 1]) < 0) {
+            const t = tied[p]; tied[p] = tied[p - 1]; tied[p - 1] = t; p--;
+          }
+        } else if (lexCmp(s, tied[tied.length - 1]) < 0) {
+          let p = tied.length - 1;
+          tied[p] = s;
+          while (p > 0 && lexCmp(tied[p], tied[p - 1]) < 0) {
+            const t = tied[p]; tied[p] = tied[p - 1]; tied[p - 1] = t; p--;
+          }
+        }
       }
     }
+    definite.sort((a, b) => counts[b] - counts[a] || lexCmp(a, b));
+    chosen = definite.concat(tied);
   }
-  for (let k = 0; k < ties.length; k++) top.push(ties[k]);
-}
-// Insertion sort the <=10 winners: count desc, word asc.
-for (let a = 1; a < top.length; a++) {
-  const slot = top[a];
-  const c = tab[(slot << 2) + 3];
-  let p = a - 1;
-  while (p >= 0) {
-    const pc = tab[(top[p] << 2) + 3];
-    if (pc > c || (pc === c && cmpSlots(top[p], slot) < 0)) break;
-    top[p + 1] = top[p];
-    p--;
+
+  let out = '';
+  for (let k = 0; k < chosen.length; k++) {
+    const s = chosen[k];
+    out += buf.toString('latin1', starts[s], starts[s] + lens[s]) +
+      ' ' + counts[s] + '\n';
   }
-  top[p + 1] = slot;
+  writeFileSync('/output/' + id + '.out', out);
 }
 
-let out = '';
-for (let k = 0; k < top.length; k++) {
-  const base = top[k] << 2;
-  out += buf.toString('latin1', tab[base + 1], tab[base + 1] + tab[base + 2]) +
-    ' ' + tab[base + 3] + '\n';
-}
-const id = name.endsWith('.in') ? name.slice(0, -3) : name;
-writeFileSync('/output/' + id + '.out', out);
+main();
